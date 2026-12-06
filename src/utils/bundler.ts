@@ -51,6 +51,7 @@ export class Bundler {
   }
 
   public async issue() {
+    if (this._bundle.length === 0) return;
     if (this._timerId) {
       clearTimeout(this._timerId);
     }

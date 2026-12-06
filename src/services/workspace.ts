@@ -11,7 +11,7 @@ import { GlobalBus } from '@/services/event-bus';
 import * as utils from '@/utils/index';
 import { Toast } from '@/utils/toast';
 
-import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
+import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub, SyncGap } from '@/services/ndn';
 import type { Router } from 'vue-router';
 import type { IWkspStats } from '@/services/types';
 
@@ -44,6 +44,14 @@ export class Workspace {
   }>();
   private readonly seenRefreshPings = new Map<string, number>();
   private ownerRecoveryRetryTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private syncRecoveryTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private syncRecoveryGeneration = 0;
+  private syncRecoveryTask: Promise<void> | null = null;
+  private syncRepublishTask: Promise<void> | null = null;
+  private syncRepublishGeneration = 0;
+  private checkpointTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private checkpointTask: Promise<void> | null = null;
+  private destroyed = false;
 
 
 
@@ -82,6 +90,7 @@ export class Workspace {
     let chat: WorkspaceChat | null = null;
     let proj: WorkspaceProjManager | null = null;
     let invite: WorkspaceInviteManager | null = null;
+    let startupWorkspace: Workspace | null = null;
     try {
 
       api = await ndn.api.get_workspace(metadata.name, metadata.ignore ?? false);
@@ -129,21 +138,23 @@ export class Workspace {
       const inviteManager = invite;
 
       const workspace = new Workspace(metadata, api, provider, chat, proj, inviteManager);
+      startupWorkspace = workspace;
+      api.on_sync_gap = (gap) => workspace.scheduleSyncRecovery(gap);
+      api.can_publish = () => inviteManager.canPublish();
       inviteManager.setOnOwnerSessionAdvanced(async () => {
         await workspace.republishEncryptedState();
       });
-      workspace.registerRefreshHandlers();
-      await api.set_on_refresh_req(workspace.currentDeviceIdentity(), async () => {
-        await workspace.republishEncryptedState();
+      inviteManager.setOnSessionRestored(() => workspace.onSessionRestored());
+      inviteManager.configureCheckpointDocuments({
+        collect: async () => ({ root: await provider!.exportCheckpoint(), ...await proj!.exportCheckpoints() }),
+        apply: async groups => {
+          if (groups.root) await provider!.applyCheckpoint(groups.root);
+          await proj!.applyCheckpoints(groups);
+        },
       });
-      if (metadata.owner) {
-        await api.set_on_mls_rst_req(workspace.currentDeviceIdentity(), async () => {
-          if (!inviteManager.isMasterDevice()) {
-            throw new Error('Only the master owner device can reset MLS state');
-          }
-          await inviteManager.resetGroupMlsState();
-        });
-      }
+      workspace.startCheckpointing();
+      workspace.registerRefreshHandlers();
+      await workspace.registerRequestHandlers();
 
       // All consumers are now ready, so incoming root SVS updates can be
       // processed immediately instead of being buffered during startup.
@@ -178,17 +189,22 @@ export class Workspace {
         console.warn('Failed to finish MLS recovery cleanup', e);
       }
       workspace.scheduleAutoOwnerRecovery();
+      if (metadata.syncRecoveryPending || metadata.syncRepublishPending || metadata.mlsRecoverySessionId) await workspace.scheduleSyncRecovery();
 
       return workspace;
     } catch (e) {
       // Startup can fail after SVS has attached its route. Tear down every
       // completed layer before allowing setup() to retry the same workspace.
       const cleanupErrors: unknown[] = [];
-      try { await provider?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-      try { await invite?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-      try { await proj?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-      try { await chat?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
-      try { await api?.stop(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      if (startupWorkspace) {
+        try { await startupWorkspace.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      } else {
+        try { await provider?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+        try { await invite?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+        try { await proj?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+        try { await chat?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+        try { await api?.stop(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      }
       if (cleanupErrors.length) {
         console.warn('Workspace startup cleanup was incomplete', cleanupErrors);
       }
@@ -201,6 +217,42 @@ export class Workspace {
    * This will stop the SVS instance and disconnect from the testbed.
    */
   public async destroy() {
+    const failures: unknown[] = [];
+    for (const close of [
+      () => this.stopRecovery(),
+      () => this.provider.destroy(),
+      () => this.proj.destroy(),
+      () => this.chat.destroy(),
+      () => this.invite.destroy(),
+      () => this.api.stop(),
+    ]) {
+      try { await close(); } catch (err) { failures.push(err); }
+    }
+    if (globalThis.ActiveWorkspace === this) globalThis.ActiveWorkspace = null;
+    if (failures.length) throw failures[0];
+  }
+
+  private startCheckpointing(): void {
+    this.checkpointTimer = globalThis.setTimeout(() => {
+      this.checkpointTimer = null;
+      this.checkpointTask = this.invite.synchronizeCheckpoint().catch(error => {
+        console.warn('Workspace checkpoint will retry', error);
+      }).finally(() => {
+        this.checkpointTask = null;
+        if (!this.destroyed) this.startCheckpointing();
+      });
+    }, 15_000);
+  }
+
+  private async stopRecovery(): Promise<void> {
+    this.destroyed = true;
+    if (this.checkpointTimer) globalThis.clearTimeout(this.checkpointTimer);
+    await this.checkpointTask;
+    this.api.on_sync_gap = undefined;
+    this.api.can_publish = () => false;
+    if (this.syncRecoveryTimer) globalThis.clearTimeout(this.syncRecoveryTimer);
+    await this.syncRecoveryTask;
+    await this.syncRepublishTask?.catch(() => {});
     for (const off of this.refreshUnsubs) {
       off();
     }
@@ -210,16 +262,6 @@ export class Workspace {
     if (this.ownerRecoveryRetryTimer) {
       globalThis.clearTimeout(this.ownerRecoveryRetryTimer);
       this.ownerRecoveryRetryTimer = null;
-    }
-
-    await this.provider?.destroy();
-    await this.proj.destroy();
-    await this.chat.destroy();
-    await this.invite.destroy();
-    await this.api?.stop();
-
-    if (globalThis.ActiveWorkspace === this) {
-      globalThis.ActiveWorkspace = null;
     }
   }
 
@@ -232,7 +274,110 @@ export class Workspace {
     );
   }
 
+  private async registerRequestHandlers(): Promise<void> {
+    await this.api.set_on_refresh_req(this.currentDeviceIdentity(), () => this.republishEncryptedState());
+    if (this.metadata.owner) {
+      await this.api.set_on_mls_rst_req(this.currentDeviceIdentity(), async () => {
+        if (!this.invite.isMasterDevice()) throw new Error('Only the master owner device can reset MLS state');
+        await this.invite.resetGroupMlsState();
+      });
+    }
+  }
+
+  private async onSessionRestored(): Promise<void> {
+    await this.scheduleSyncRecovery({ reason: 'unpublished' });
+    await this.publishPendingState();
+  }
+
+  private async publishPendingState(): Promise<void> {
+    if (this.syncRepublishTask) return this.syncRepublishTask;
+    if (!this.metadata.syncRepublishPending || !this.invite.canPublish() || this.destroyed) return;
+    const generation = this.syncRepublishGeneration;
+    this.syncRepublishTask = (async () => {
+      await this.republishEncryptedState();
+      if (generation !== this.syncRepublishGeneration) return;
+      this.metadata.syncRepublishPending = false;
+      await _o.stats.put(this.metadata.name, this.metadata);
+    })();
+    try {
+      await this.syncRepublishTask;
+    } finally {
+      this.syncRepublishTask = null;
+    }
+  }
+
+  private async scheduleSyncRecovery(gap?: SyncGap): Promise<void> {
+    if (this.destroyed || this.metadata.revoked) return;
+    const previousSession = this.metadata.mlsRecoverySessionId;
+    if (gap?.reason === 'unpublished') this.syncRepublishGeneration++;
+    const newlyUnpublished = gap?.reason === 'unpublished' && !this.metadata.syncRepublishPending;
+    if (newlyUnpublished) this.metadata.syncRepublishPending = true;
+    if (gap?.session_id && gap.publisher === '/32=owner' && this.invite.needsSessionRecovery(gap.session_id)) {
+      this.metadata.mlsRecoverySessionId = gap.session_id;
+    }
+    this.syncRecoveryGeneration++;
+    try {
+      if (!this.metadata.syncRecoveryPending || newlyUnpublished || previousSession !== this.metadata.mlsRecoverySessionId) {
+        this.metadata.syncRecoveryPending = true;
+        await _o.stats.put(this.metadata.name, this.metadata);
+      }
+    } finally {
+      if (!this.destroyed && !this.metadata.revoked) {
+        if (!this.invite.hasMlsGroup() && this.metadata.mlsRecoveryPreviousDeviceId && !this.metadata.mlsJoinRequestedAt && this.syncRecoveryTimer) {
+          globalThis.clearTimeout(this.syncRecoveryTimer);
+          this.syncRecoveryTimer = null;
+        }
+        if (!this.syncRecoveryTimer && !this.syncRecoveryTask) {
+          this.setSyncRecoveryTimer(5_000);
+        }
+      }
+    }
+  }
+
+  private setSyncRecoveryTimer(delay: number): void {
+    this.syncRecoveryTimer = globalThis.setTimeout(() => {
+      this.syncRecoveryTask = this.recoverSync();
+    }, delay);
+  }
+
+  private async recoverSync(): Promise<void> {
+    this.syncRecoveryTimer = null;
+    if (this.destroyed || this.metadata.revoked) return;
+    const generation = this.syncRecoveryGeneration;
+    try {
+      await _o.stats.put(this.metadata.name, this.metadata);
+      if (this.destroyed || this.metadata.revoked) return;
+      if (await this.invite.recoverMissingSession()) {
+        if (this.destroyed) return;
+        await this.registerRequestHandlers();
+        if (this.metadata.owner) {
+          this.scheduleAutoOwnerRecovery(0);
+        } else if (!this.metadata.mlsJoinRequestedAt || Date.now() - this.metadata.mlsJoinRequestedAt >= 60_000) {
+          await this.invite.requestMlsJoin();
+        }
+      }
+      if (this.destroyed) return;
+      await this.publishPendingState();
+      await this.sosRequest(6_000);
+      if (!this.invite.hasMlsGroup() && this.metadata.mlsJoinRequested) {
+        throw new Error('Waiting for MLS rejoin');
+      }
+      if (!this.destroyed && generation === this.syncRecoveryGeneration) {
+        this.metadata.syncRecoveryPending = false;
+        await _o.stats.put(this.metadata.name, this.metadata);
+      }
+    } catch (err) {
+      console.warn('Workspace sync recovery will retry', err);
+    } finally {
+      this.syncRecoveryTask = null;
+      if (!this.destroyed && !this.metadata.revoked && this.metadata.syncRecoveryPending) {
+        this.setSyncRecoveryTimer(!this.invite.hasMlsGroup() && !this.metadata.mlsJoinRequestedAt ? 5_000 : 30_000);
+      }
+    }
+  }
+
   private async handleRefreshPing(pubs: RefreshPingPub[]): Promise<void> {
+    if (!this.invite.canPublish()) return;
     const now = Date.now();
     this.pruneRefreshState(now);
     const currentIdentity = this.currentDeviceIdentity();
@@ -309,6 +454,7 @@ export class Workspace {
 
     try {
       while (Date.now() < deadline) {
+        if (this.destroyed) throw new Error('Workspace closed');
         const responders = this.getRefreshResponders(requestId)
           .filter((pub) => !attemptedResponders.has(pub.responder));
 
@@ -322,6 +468,7 @@ export class Workspace {
           attemptedResponders.add(responder.responder);
 
           try {
+            if (!this.invite.canPublish()) continue;
             const status = await this.requestRefresh(requestId, responder.responder);
             if (status === 'ok') {
               return {
@@ -359,6 +506,7 @@ export class Workspace {
   }
 
   private scheduleAutoOwnerRecovery(delayMs = Workspace.OWNER_RECOVERY_AUTO_DELAY_MS): void {
+    if (this.destroyed) return;
     if (this.ownerRecoveryRetryTimer) return;
     if (!this.invite.shouldAutoRecoverOwnerMls()) return;
 
@@ -449,11 +597,13 @@ export class Workspace {
 
   private async autoRecoverOwnerMlsIfNeeded(): Promise<void> {
     try {
+      if (this.destroyed) return;
       if (!this.invite.shouldAutoRecoverOwnerMls()) return;
       if (this.shouldSkipOwnerRecoveryRequest()) return;
 
       const responder = await this.findOwnerRecoveryResponder();
       if (!responder) return;
+      if (this.destroyed) return;
       if (!this.invite.shouldAutoRecoverOwnerMls()) return;
       if (this.shouldSkipOwnerRecoveryRequest()) return;
 
@@ -556,8 +706,12 @@ export class Workspace {
    * members can recover the current encrypted state under the new session.
    */
   public async republishEncryptedState(): Promise<void> {
-    await this.provider.republishEncryptedState();
-    await this.proj.republishEncryptedState();
+    const results = await Promise.allSettled([
+      this.provider.republishEncryptedState(),
+      this.proj.republishEncryptedState(),
+    ]);
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length) throw failures[0].reason;
   }
 
   /**

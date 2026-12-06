@@ -30,3 +30,7 @@ npm run go:wasm # build Go WebAssembly module
 ```
 
 The latest deployment uses Node version 22.
+
+## Workspace recovery
+
+See [workspace checkpoints](docs/mls-recovery.md) for coordinator deployment and enrollment.

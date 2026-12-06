@@ -3,6 +3,8 @@ import * as awareProto from 'y-protocols/awareness.js';
 
 import { GlobalBus } from '@/services/event-bus';
 import { SvsProvider } from '@/services/svs-provider';
+import { encode, decode } from './recovery/protocol';
+import type { Documents } from './recovery/client';
 import * as opfs from '@/services/opfs';
 import * as utils from '@/utils';
 import { nanoid } from 'nanoid';
@@ -87,26 +89,69 @@ export class WorkspaceProjManager {
     return proj;
   }
 
+  public async exportCheckpoints(): Promise<Documents> {
+    const groups: Documents = Object.create(null);
+    for (const meta of this.getProjects()) {
+      const existing = this.instances.get(meta.uuid);
+      if (existing) {
+        groups[meta.uuid] = await existing.exportCheckpoint();
+        continue;
+      }
+      const db = new _o.ProjDb(`${utils.escapeUrlName(this.wksp.group)}-${meta.uuid}`);
+      try {
+        const docs: Record<string, string> = Object.create(null);
+        for (const uuid of await db.updateListUUID()) {
+          const updates = await db.updateGetAll(uuid);
+          docs[uuid] = encode(Y.mergeUpdatesV2(updates.map(entry => entry.update)));
+        }
+        groups[meta.uuid] = docs;
+      } finally { await db.close(); }
+    }
+    return groups;
+  }
+
+  public async applyCheckpoints(groups: Documents): Promise<void> {
+    for (const meta of this.getProjects()) {
+      const documents = groups[meta.uuid];
+      if (!documents) continue;
+      const existing = this.instances.get(meta.uuid);
+      if (existing) {
+        await existing.applyCheckpoint(documents);
+        continue;
+      }
+      const db = new _o.ProjDb(`${utils.escapeUrlName(this.wksp.group)}-${meta.uuid}`);
+      try {
+        await db.updatePutAll(Object.entries(documents).map(([uuid, update]) => ({ uuid, update: decode(update), utime: Date.now() })));
+      } finally { await db.close(); }
+    }
+  }
+
   /**
    * Republish the encrypted Yjs state for every project provider.
    * Existing project instances are reused; unopened projects are loaded
    * temporarily for the republish and then torn down again.
    */
   public async republishEncryptedState(): Promise<void> {
+    const failures: unknown[] = [];
     for (const meta of this.getProjects()) {
-      const existing = this.instances.get(meta.uuid);
-      if (existing) {
-        await existing.republishEncryptedState();
-        continue;
-      }
-
-      const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
       try {
-        await temp.republishEncryptedState();
-      } finally {
-        await temp.destroy();
+        const existing = this.instances.get(meta.uuid);
+        if (existing) {
+          await existing.republishEncryptedState();
+          continue;
+        }
+
+        const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
+        try {
+          await temp.republishEncryptedState();
+        } finally {
+          await temp.destroy();
+        }
+      } catch (err) {
+        failures.push(err);
       }
     }
+    if (failures.length) throw failures[0];
   }
 }
 
@@ -158,6 +203,9 @@ export class WorkspaceProj {
     this.root.destroy();
     await this.provider.destroy();
   }
+
+  public exportCheckpoint(): Promise<Record<string, string>> { return this.provider.exportCheckpoint(); }
+  public applyCheckpoint(documents: Record<string, string>): Promise<void> { return this.provider.applyCheckpoint(documents); }
 
   /**
    * Republish the encrypted Yjs state for this project provider.

@@ -28,3 +28,5 @@ require (
 	golang.org/x/sys v0.42.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+replace github.com/named-data/ndnd => github.com/markverick/ndnd v0.0.0-20261205054116-706124644e91

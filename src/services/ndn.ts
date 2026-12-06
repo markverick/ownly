@@ -111,6 +111,8 @@ export type IdentityKeyInfo = {
 };
 
 export interface WorkspaceAPI {
+  on_sync_gap?: (gap: SyncGap) => Promise<void>;
+  can_publish?: () => boolean;
   /** Name of this user / node */
   name: string;
   /** Overall prefix of workspace */
@@ -167,6 +169,12 @@ export type MlsRefPub = {
   seq_num: number;
 };
 
+export type SyncGap = {
+  reason: 'unavailable' | 'missing_key' | 'missing_dependency' | 'unpublished';
+  session_id?: string;
+  publisher?: string;
+};
+
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
   /** Sync prefix of the instance */
@@ -215,6 +223,7 @@ export interface SvsAloApi {
     on_mls_commit_ref?: SvsAloSub<MlsRefPub>;
     on_refresh_ping?: SvsAloSub<RefreshPingPub>;
     on_refresh_pong?: SvsAloSub<RefreshPongPub>;
+    on_sync_gap?: SvsAloSub<SyncGap>;
   }): Promise<void>;
 
   /** Awareness instance piggybacking on this SVS instance */
