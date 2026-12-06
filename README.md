@@ -30,3 +30,21 @@ npm run go:wasm # build Go WebAssembly module
 ```
 
 The latest deployment uses Node version 22.
+
+## Tests
+
+```sh
+npm ci
+npm test
+cd ndn && go test ./app/tlv
+```
+
+The component tests use `fake-indexeddb`, real OpenMLS WASM, and stubbed
+transport. They cover recovery persistence, missing document dependencies,
+publication retries, interrupted sends, MLS storage failures, and project
+failure isolation. Transport-key recovery requires the retained MLS device key
+and a current member whose signing key is known to that device. It restores
+application encryption without changing MLS membership. Recovered peers retain
+verified membership information so they can help other devices without replaying
+missing MLS commits. They do not exercise NDN signature validation, trust-schema
+enforcement, or full application startup.
