@@ -31,6 +31,20 @@ npm run go:wasm # build Go WebAssembly module
 
 The latest deployment uses Node version 22.
 
-## Workspace recovery
+## Tests
 
-See [workspace checkpoints](docs/mls-recovery.md) for coordinator deployment and enrollment.
+Use Node.js 24 or later for the SQLite coordinator tests.
+
+```sh
+npm ci
+npm test
+```
+
+The component tests exercise real OpenMLS WASM and SQLite, with an isolated
+transport and IndexedDB adapter. They cover missing publications, document
+checkpoints, native MLS resynchronization, revocation, concurrent writers,
+uncertain acknowledgements, expired admission KeyPackages, and delivery retries.
+They do not replace browser, NDN certificate-enrollment, or deployment tests.
+
+See [workspace checkpoints](docs/mls-recovery.md) for coordinator deployment and
+workspace enrollment.
