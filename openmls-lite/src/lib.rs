@@ -3,7 +3,7 @@ use wasm_bindgen::{prelude::*, JsCast};
 
 use openmls::group::{MlsGroup, MlsGroupCreateConfig, StagedWelcome};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_traits::OpenMlsProvider;
+use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer, OpenMlsProvider};
 use tls_codec::{Serialize, Deserialize};
 use std::rc::Rc;
 use std::collections::HashMap;
@@ -294,6 +294,45 @@ impl Group {
         Ok(out)
     }
     
+    #[wasm_bindgen]
+    pub fn sign_recovery_message(&self, payload: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let mut message = b"ownly/transport-key-recovery/v1\0".to_vec();
+        message.extend_from_slice(payload);
+        self.signer.sign(&message).map_err(err)
+    }
+
+    #[wasm_bindgen]
+    pub fn verify_recovery_signature(&self, public_key: &[u8], payload: &[u8], signature: &[u8]) -> bool {
+        let mut message = b"ownly/transport-key-recovery/v1\0".to_vec();
+        message.extend_from_slice(payload);
+        self.provider().crypto().verify_signature(
+            self.group.ciphersuite().signature_algorithm(), &message, public_key, signature,
+        ).is_ok()
+    }
+
+    #[wasm_bindgen]
+    pub fn verify_recovery_message(&self, identity: &[u8], payload: &[u8], signature: &[u8]) -> bool {
+        self.group.members().any(|member| {
+            let Ok((member_identity, _)) = decode_workspace_credential(member.credential.serialized_content()) else {
+                return false;
+            };
+            member_identity == identity && self.verify_recovery_signature(&member.signature_key, payload, signature)
+        })
+    }
+
+    #[wasm_bindgen]
+    pub fn recovery_members(&self) -> Result<js_sys::Array, JsValue> {
+        let out = js_sys::Array::new();
+        for member in self.group.members() {
+            let (identity, _) = decode_workspace_credential(member.credential.serialized_content())?;
+            let value = js_sys::Object::new();
+            js_sys::Reflect::set(&value, &"identity".into(), &std::str::from_utf8(identity).map_err(err)?.into())?;
+            js_sys::Reflect::set(&value, &"signingKey".into(), &js_sys::Uint8Array::from(member.signature_key.as_slice()).into())?;
+            out.push(&value);
+        }
+        Ok(out)
+    }
+
     #[wasm_bindgen]
     pub fn export_secret(&self, label: &str, context: &[u8], len: usize) -> Result<Vec<u8>, JsValue> {
         self.group.export_secret(self.provider().crypto(), label, context, len).map_err(err)

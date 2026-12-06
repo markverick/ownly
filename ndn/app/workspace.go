@@ -923,8 +923,9 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 
 			// Create new SVS ALO instance
 			svsAlo, err := ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
-				Name:         nodeName,
-				InitialState: stateWire,
+				Name:          nodeName,
+				InitialState:  stateWire,
+				ResyncOnError: true,
 
 				Svs: ndn_sync.SvSyncOpts{
 					Client:      client,
@@ -1462,13 +1463,17 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(name.String()), nil
 		}),
 
-		// pub_refresh_pong(requestId: string, requester: string, responder: string, freshness: number, sentAt: string): Promise<string>;
+		// pub_refresh_pong(requestId: string, requester: string, responder: string, freshness: number, sentAt: string, sessionId?: string): Promise<string>;
 		"pub_refresh_pong": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			requestId := p[0].String()
 			requester := p[1].String()
 			responder := p[2].String()
 			freshness := uint64(p[3].Int())
 			sentAt := p[4].String()
+			sessionID := optional.None[string]()
+			if len(p) > 5 && p[5].Type() == js.TypeString {
+				sessionID.Set(p[5].String())
+			}
 
 			if requestId == "" || requester == "" || responder == "" {
 				return nil, fmt.Errorf("invalid request parameters")
@@ -1481,6 +1486,7 @@ func (a *App) SvsAloJs(
 					Responder: responder,
 					Freshness: freshness,
 					SentAt:    sentAt,
+					SessionID: sessionID,
 				},
 			}
 
@@ -1651,6 +1657,60 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(name.String()), nil
 		}),
 
+		// pub_transport_key_request(invitee: string, blobName: string, sessionId: string): Promise<string>;
+		"pub_transport_key_request": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			invitee := p[0].String()
+			blobName := p[1].String()
+			sessionId := p[2].String()
+			if invitee == "" || blobName == "" || sessionId == "" {
+				return nil, fmt.Errorf("invalid invitee, blob name, or session ID")
+			}
+
+			pub := &tlv.Message{
+				TransportKeyRequest: &tlv.MlsBlobRef{
+					Invitee:   invitee,
+					BlobName:  blobName,
+					SessionId: sessionId,
+				},
+			}
+			name, state, err := alo.Publish(pub.Encode())
+			if err != nil {
+				return nil, err
+			}
+
+			// Persist state
+			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+
+			return js.ValueOf(name.String()), nil
+		}),
+
+		// pub_transport_key_response(invitee: string, blobName: string, sessionId: string): Promise<string>;
+		"pub_transport_key_response": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			invitee := p[0].String()
+			blobName := p[1].String()
+			sessionId := p[2].String()
+			if invitee == "" || blobName == "" || sessionId == "" {
+				return nil, fmt.Errorf("invalid invitee, blob name, or session ID")
+			}
+
+			pub := &tlv.Message{
+				TransportKeyResponse: &tlv.MlsBlobRef{
+					Invitee:   invitee,
+					BlobName:  blobName,
+					SessionId: sessionId,
+				},
+			}
+			name, state, err := alo.Publish(pub.Encode())
+			if err != nil {
+				return nil, err
+			}
+
+			// Persist state
+			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+
+			return js.ValueOf(name.String()), nil
+		}),
+
 		// retry_pending_decrypts(): Promise<void>;
 		"retry_pending_decrypts": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			// MLS state can be restored outside an SVS receive callback, so callers
@@ -1680,7 +1740,14 @@ func (a *App) SvsAloJs(
 			// Index exact publications for deduplication and streams for ordering.
 			pendingDecryptKeys := make(map[string]struct{})
 			pendingDecryptStreams := make(map[string]int)
-			var deferredSvsState []byte
+			decryptableYjs := func(pub ndn_sync.SvsPub) bool {
+				msg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
+				if err != nil {
+					return false
+				}
+				msg, err = a.decryptPub(msg)
+				return err == nil && msg.YjsDelta != nil
+			}
 
 			// Boot time distinguishes separate runs of the same publisher.
 			pendingPubKey := func(pub ndn_sync.SvsPub) string {
@@ -1740,9 +1807,12 @@ func (a *App) SvsAloJs(
 				yjsDeltas := js.Global().Get("Array").New()
 				mlsKpRefs := js.Global().Get("Array").New()
 				mlsWelcomeRefs := js.Global().Get("Array").New()
+				transportKeyRequests := js.Global().Get("Array").New()
+				transportKeyResponses := js.Global().Get("Array").New()
 				mlsCommitRefs := js.Global().Get("Array").New()
 				refreshPings := js.Global().Get("Array").New()
 				refreshPongs := js.Global().Get("Array").New()
+				syncGaps := js.Global().Get("Array").New()
 
 				for _, pub := range pubs {
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
@@ -1751,13 +1821,15 @@ func (a *App) SvsAloJs(
 						continue
 					}
 
-					if pmsg.AeadBlock != nil {
-						// Queue only missing-key ciphertext. If this publisher already
-						// has a pending entry, queue later ciphertext as well so sequence
-						// numbers cannot overtake the blocked publication.
-						sessionID := pmsg.AeadBlock.SessionID
-						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
-						if streamBlocked || a.cipherForSession(sessionID) == nil {
+					encrypted := pmsg.AeadBlock != nil
+					sessionID := ""
+					if encrypted {
+						sessionID = pmsg.AeadBlock.SessionID
+						if a.cipherForSession(sessionID) == nil {
+							syncGaps.Call("push", js.ValueOf(map[string]any{
+								"reason": "missing_key", "session_id": sessionID,
+								"publisher": pub.Publisher.String(),
+							}))
 							queuePendingDecryptPub(pub, sessionID)
 							continue
 						}
@@ -1766,6 +1838,10 @@ func (a *App) SvsAloJs(
 					pmsg, err = a.decryptPub(pmsg)
 					if err != nil {
 						log.Error(nil, "Failed to decrypt publication", "err", err)
+						continue
+					}
+					if encrypted && enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0 && pmsg.YjsDelta == nil {
+						queuePendingDecryptPub(pub, sessionID)
 						continue
 					}
 
@@ -1854,6 +1930,26 @@ func (a *App) SvsAloJs(
 							"seq_num":    pub.SeqNum,
 						}))
 
+					case pmsg.TransportKeyResponse != nil:
+						transportKeyResponses.Call("push", js.ValueOf(map[string]any{
+							"invitee":    pmsg.TransportKeyResponse.Invitee,
+							"blob_name":  pmsg.TransportKeyResponse.BlobName,
+							"session_id": pmsg.TransportKeyResponse.SessionId,
+							"publisher":  pub.Publisher.String(),
+							"boot_time":  pub.BootTime,
+							"seq_num":    pub.SeqNum,
+						}))
+
+					case pmsg.TransportKeyRequest != nil:
+						transportKeyRequests.Call("push", js.ValueOf(map[string]any{
+							"invitee":    pmsg.TransportKeyRequest.Invitee,
+							"blob_name":  pmsg.TransportKeyRequest.BlobName,
+							"session_id": pmsg.TransportKeyRequest.SessionId,
+							"publisher":  pub.Publisher.String(),
+							"boot_time":  pub.BootTime,
+							"seq_num":    pub.SeqNum,
+						}))
+
 					case pmsg.RefreshPing != nil:
 						refreshPings.Call("push", js.ValueOf(map[string]any{
 							"request_id": pmsg.RefreshPing.RequestId,
@@ -1871,6 +1967,7 @@ func (a *App) SvsAloJs(
 							"responder":  pmsg.RefreshPong.Responder,
 							"freshness":  pmsg.RefreshPong.Freshness,
 							"sent_at":    pmsg.RefreshPong.SentAt,
+							"session_id": pmsg.RefreshPong.SessionID.GetOr(""),
 							"publisher":  pub.Publisher.String(),
 							"boot_time":  pub.BootTime,
 							"seq_num":    pub.SeqNum,
@@ -1897,20 +1994,18 @@ func (a *App) SvsAloJs(
 				invokeBatch("on_yjs_delta", yjsDeltas)
 				invokeBatch("on_mls_kp_ref", mlsKpRefs)
 				invokeBatch("on_mls_welcome_ref", mlsWelcomeRefs)
+				invokeBatch("on_transport_key_request", transportKeyRequests)
+				invokeBatch("on_transport_key_response", transportKeyResponses)
 				invokeBatch("on_mls_commit_ref", mlsCommitRefs)
 				invokeBatch("on_refresh_ping", refreshPings)
 				invokeBatch("on_refresh_pong", refreshPongs)
+				invokeBatch("on_sync_gap", syncGaps)
 			}
 
-			// Retry the decryptable prefix of each publisher boot stream. A missing
-			// earlier key keeps later entries in that stream queued.
+			// Retry Yjs updates independently and preserve order for other messages.
 			retryPendingDecryptPubs = func() {
 				prunePendingDecryptPubs(time.Now())
 				if len(pendingDecryptPubs) == 0 {
-					if deferredSvsState != nil {
-						jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(deferredSvsState)))
-						deferredSvsState = nil
-					}
 					return
 				}
 
@@ -1919,7 +2014,7 @@ func (a *App) SvsAloJs(
 				blockedStreams := make(map[string]bool)
 				for _, pending := range pendingDecryptPubs {
 					streamKey := pendingStreamKey(pending.pub)
-					if blockedStreams[streamKey] || a.cipherForSession(pending.sessionID) == nil {
+					if (blockedStreams[streamKey] && !decryptableYjs(pending.pub)) || a.cipherForSession(pending.sessionID) == nil {
 						blockedStreams[streamKey] = true
 						remaining = append(remaining, pending)
 						continue
@@ -1932,14 +2027,18 @@ func (a *App) SvsAloJs(
 				if len(ready) > 0 {
 					sendPub(ready, false)
 				}
-				if len(pendingDecryptPubs) == 0 && deferredSvsState != nil {
-					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(deferredSvsState)))
-					deferredSvsState = nil
-				}
 			}
 
 			// Subscribe to the SVS instance
 			alo.SubscribePublisher(enc.Name{}, func(pub ndn_sync.SvsPub) {
+				if pub.IsUnavailable {
+					cb := p[0].Get("on_sync_gap")
+					if cb.Type() == js.TypeFunction {
+						jsutil.Await(cb.Invoke(js.ValueOf([]any{map[string]any{"reason": "unavailable"}})))
+					}
+					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(pub.State.Join())))
+					return
+				}
 				retryPendingDecryptPubs()
 
 				if !pub.IsSnapshot {
@@ -1964,7 +2063,7 @@ func (a *App) SvsAloJs(
 						}
 
 						msg, parseErr := tlv.ParseMessage(enc.NewWireView(entry.Content), true)
-						if parseErr == nil && (msg.MlsWelcome != nil || msg.MlsCommit != nil) {
+						if parseErr == nil && (msg.MlsWelcome != nil || msg.MlsCommit != nil || msg.TransportKeyRequest != nil || msg.TransportKeyResponse != nil) {
 							mlsTransitionPubs = append(mlsTransitionPubs, snapshotPub)
 						} else {
 							otherPubs = append(otherPubs, snapshotPub)
@@ -1977,17 +2076,8 @@ func (a *App) SvsAloJs(
 				}
 				retryPendingDecryptPubs()
 
-				// Keep the previously persisted SVS cursor while encrypted publications
-				// are pending. A restart can then fetch them again if the in-memory queue
-				// does not get a chance to drain.
-				if len(pendingDecryptPubs) == 0 {
-					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(pub.State.Join())))
-					deferredSvsState = nil
-				} else {
-					// Save the newest cursor in memory, but do not commit it while data
-					// remains queued. A restart will then refetch the unresolved range.
-					deferredSvsState = append(deferredSvsState[:0], pub.State.Join()...)
-				}
+				// Recovery requests current state independently of the receive cursor.
+				jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(pub.State.Join())))
 
 				return
 			})

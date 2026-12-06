@@ -245,6 +245,16 @@ export class Group {
         return ret >>> 0;
     }
     /**
+     * @returns {Array<any>}
+     */
+    recovery_members() {
+        const ret = wasm.group_recovery_members(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * @param {Uint32Array} leaves
      * @returns {any}
      */
@@ -256,6 +266,53 @@ export class Group {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {Uint8Array} payload
+     * @returns {Uint8Array}
+     */
+    sign_recovery_message(payload) {
+        const ptr0 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.group_sign_recovery_message(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * @param {Uint8Array} identity
+     * @param {Uint8Array} payload
+     * @param {Uint8Array} signature
+     * @returns {boolean}
+     */
+    verify_recovery_message(identity, payload, signature) {
+        const ptr0 = passArray8ToWasm0(identity, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray8ToWasm0(signature, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.group_verify_recovery_message(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        return ret !== 0;
+    }
+    /**
+     * @param {Uint8Array} public_key
+     * @param {Uint8Array} payload
+     * @param {Uint8Array} signature
+     * @returns {boolean}
+     */
+    verify_recovery_signature(public_key, payload, signature) {
+        const ptr0 = passArray8ToWasm0(public_key, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray8ToWasm0(signature, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.group_verify_recovery_signature(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        return ret !== 0;
     }
 }
 if (Symbol.dispose) Group.prototype[Symbol.dispose] = Group.prototype.free;

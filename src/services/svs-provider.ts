@@ -17,15 +17,24 @@ export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
   private readonly bundlers = new Map<string, Bundler>;
+  private readonly closingDocs = new Map<string, Promise<void>>();
   private readonly aware = new Map<string, awareProto.Awareness>();
 
   private readonly persistDirty = new Set<string>();
+  private readonly pendingDependencies = new Map<string, string>();
+  private readonly pendingWrites = new Set<Promise<number>>();
+  private readonly pendingLocalWrites = new Map<Promise<void>, string>();
+  private unpublishedGeneration = 0;
   private lastCompaction = 0;
   private isCompacting = false;
 
   private onMlsKpRef: MlsRefHandler = async () => {};
   private onMlsWelcomeRef: MlsRefHandler = async () => {};
   private onMlsCommitRef: MlsRefHandler = async () => {};
+  private onTransportKeyRequest: MlsRefHandler = async () => {};
+  private pendingTransportKeyRequests: MlsRefPub[] = [];
+  private onTransportKeyResponse: MlsRefHandler = async () => {};
+  private pendingTransportKeyResponses: MlsRefPub[] = [];
   private mlsCallbacksReady = false;
   private pendingMlsKpRefs: MlsRefPub[] = [];
   private pendingMlsWelcomeRefs: MlsRefPub[] = [];
@@ -48,10 +57,14 @@ export class SvsProvider {
   public setMlsCallbacks(cb: {
     onMlsKpRef?: MlsRefHandler;
     onMlsWelcomeRef?: MlsRefHandler;
+    onTransportKeyRequest?: MlsRefHandler;
+    onTransportKeyResponse?: MlsRefHandler;
     onMlsCommitRef?: MlsRefHandler;
   }) {
     if (cb.onMlsKpRef) this.onMlsKpRef = cb.onMlsKpRef;
     if (cb.onMlsWelcomeRef) this.onMlsWelcomeRef = cb.onMlsWelcomeRef;
+    if (cb.onTransportKeyRequest) this.onTransportKeyRequest = cb.onTransportKeyRequest;
+    if (cb.onTransportKeyResponse) this.onTransportKeyResponse = cb.onTransportKeyResponse;
     if (cb.onMlsCommitRef) this.onMlsCommitRef = cb.onMlsCommitRef;
   }
 
@@ -65,11 +78,11 @@ export class SvsProvider {
     await this.enqueueMlsDispatch(async () => this.flushPendingMlsRefs());
   }
 
-  private enqueueMlsDispatch(task: () => Promise<void>): Promise<void> {
+  public enqueueMlsDispatch<T>(task: () => Promise<T>): Promise<T> {
     const run = this.mlsDispatchTail.then(task, task);
     // Keep one rejected callback from preventing later MLS publications from
     // being handled, while still returning the error to the current caller.
-    this.mlsDispatchTail = run.catch(() => {});
+    this.mlsDispatchTail = run.then(() => {}, () => {});
     return run;
   }
 
@@ -81,6 +94,10 @@ export class SvsProvider {
     if (kp.length) await this.onMlsKpRef(kp);
     if (w.length) await this.onMlsWelcomeRef(w);
     if (c.length) await this.onMlsCommitRef(c);
+    const requests = this.pendingTransportKeyRequests.splice(0);
+    if (requests.length) await this.onTransportKeyRequest(requests);
+    const responses = this.pendingTransportKeyResponses.splice(0);
+    if (responses.length) await this.onTransportKeyResponse(responses);
     // Buffered MLS callbacks run after the original Go receive callback, so
     // explicitly retry any publications their newly installed keys unlocked.
     await this.svs.retry_pending_decrypts?.();
@@ -160,10 +177,14 @@ export class SvsProvider {
       }
     } finally {
       this.started = false;
+      const localWrites = await Promise.allSettled(this.pendingLocalWrites.keys());
+      const flushed = await Promise.allSettled(Array.from(this.bundlers.values(), (bundler) => bundler.issue()));
       // Stop network delivery before releasing objects used by its callbacks.
       for (const doc of this.docs.values()) {
         doc.destroy();
       }
+      const tailWrites = await Promise.allSettled(this.pendingLocalWrites.keys());
+      const writes = await Promise.allSettled(this.pendingWrites);
       for (const bundler of this.bundlers.values()) {
         bundler.dispose();
       }
@@ -171,6 +192,8 @@ export class SvsProvider {
       this.bundlers.clear();
       this.aware.clear();
       await this.db.close();
+      const failure = [...localWrites, ...flushed, ...tailWrites, ...writes].find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected') throw failure.reason;
     }
   }
 
@@ -219,6 +242,7 @@ export class SvsProvider {
                 Y.applyUpdateV2(doc, update, this);
               }
             }, this);
+            if (doc) await this.checkDependencies(uuid, doc);
           }
         } catch (e) {
           console.error('Failed to apply update', e);
@@ -252,6 +276,24 @@ export class SvsProvider {
         }
       },
 
+      on_transport_key_request: async (pub) => {
+        try {
+          if (!this.mlsCallbacksReady) { this.pendingTransportKeyRequests.push(...pub); return; }
+          await this.enqueueMlsDispatch(async () => this.onTransportKeyRequest(pub));
+        } catch (e) {
+          console.error('Transport key request failed', e);
+        }
+      },
+
+      on_transport_key_response: async (pub) => {
+        try {
+          if (!this.mlsCallbacksReady) { this.pendingTransportKeyResponses.push(...pub); return; }
+          await this.enqueueMlsDispatch(async () => this.onTransportKeyResponse(pub));
+        } catch (e) {
+          console.error('Transport key response failed', e);
+        }
+      },
+
       on_refresh_ping: async (pubs) => {
         await this.emitBatch(this.refreshPingSubs, pubs);
       },
@@ -260,10 +302,63 @@ export class SvsProvider {
         await this.emitBatch(this.refreshPongSubs, pubs);
       },
 
+      on_sync_gap: async (gaps) => {
+        for (const gap of gaps) await this.wksp.on_sync_gap?.(gap);
+      },
+
     });
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+    if ((await this.db.stateGet('unpublished'))?.[0]) {
+      await this.wksp.on_sync_gap?.({ reason: 'unpublished' });
+    }
+    for (const [uuid, doc] of this.docs) {
+      await this.checkDependencies(uuid, doc);
+    }
+  }
+
+  private async checkDependencies(uuid: string, doc: Y.Doc): Promise<void> {
+    const pending = [doc.store.pendingStructs?.update, doc.store.pendingDs];
+    if (!pending.some((update) => update)) {
+      this.pendingDependencies.delete(uuid);
+      return;
+    }
+    const hashes = await Promise.all([Y.encodeStateVector(doc), ...pending].map(async (update) =>
+      update ? utils.toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(update)))) : '',
+    ));
+    const signature = hashes.join(':');
+    if (this.pendingDependencies.get(uuid) === signature) return;
+    this.pendingDependencies.set(uuid, signature);
+    await this.wksp.on_sync_gap?.({ reason: 'missing_dependency' });
+  }
+
+  private async trackLocalWrite(uuid: string, write: Promise<void>): Promise<void> {
+    this.pendingLocalWrites.set(write, uuid);
+    try {
+      await write;
+    } finally {
+      this.pendingLocalWrites.delete(write);
+    }
+  }
+
+  private async persistLocalUpdate(uuid: string, update: Uint8Array): Promise<void> {
+    this.unpublishedGeneration++;
+    await this.db.statePut('unpublished', Uint8Array.of(1));
+    await this.persist([{ uuid, update }]);
+  }
+
+  private async publishLocalUpdate(uuid: string, update: Uint8Array): Promise<void> {
+    await this.persistLocalUpdate(uuid, update);
+    if (!this.destroyed && this.wksp.can_publish?.() !== false) {
+      try {
+        await this.svs.pub_yjs_delta(uuid, update);
+        return;
+      } catch (err) {
+        console.warn('Local update publication will retry', err);
+      }
+    }
+    if (!this.destroyed) await this.wksp.on_sync_gap?.({ reason: 'unpublished' });
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
@@ -313,12 +408,19 @@ export class SvsProvider {
    * this SVS group.
    */
   public async republishEncryptedState(): Promise<void> {
+    if (this.wksp.can_publish?.() === false) throw new Error('Waiting for current workspace encryption state');
+    const generation = this.unpublishedGeneration;
+    const writes = await Promise.allSettled(this.pendingLocalWrites.keys());
+    const failure = writes.find((result) => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
     const uuids = await this.db.updateListUUID();
     for (const uuid of uuids) {
       const merged = await this.exportDocSnapshot(uuid);
       if (!(merged instanceof Uint8Array) || merged.byteLength === 0) continue;
+      if (this.destroyed || this.wksp.can_publish?.() === false) throw new Error('Waiting for current workspace encryption state');
       await this.svs.pub_yjs_delta(uuid, merged);
     }
+    if (generation === this.unpublishedGeneration) await this.db.statePut('unpublished', new Uint8Array());
   }
 
   /**
@@ -327,17 +429,20 @@ export class SvsProvider {
    *  @param uuid UUID of the document
    */
   public async getDoc(uuid: string): Promise<Y.Doc> {
+    if (this.destroyed) throw new Error('SVS provider is closed');
     let doc = this.docs.get(uuid);
     if (doc) return doc;
+    const closing = this.closingDocs.get(uuid);
+    if (closing) {
+      await closing;
+      if (this.destroyed) throw new Error('SVS provider is closed');
+      doc = this.docs.get(uuid);
+      if (doc) return doc;
+    }
 
     let bundler = this.bundlers.get(uuid);
     if (!bundler) {
-      bundler = new Bundler(Y.mergeUpdatesV2,async (update) => {
-        // Publish update to SVS
-        await this.svs.pub_yjs_delta(uuid, update);
-        // Persist the update to IndexedDB
-        return await this.persist([{ uuid, update }]);
-      });
+      bundler = new Bundler(Y.mergeUpdatesV2, (update) => this.trackLocalWrite(uuid, this.publishLocalUpdate(uuid, update)));
       // save doc-specific bundler
       this.bundlers.set(uuid, bundler);
     }
@@ -353,18 +458,34 @@ export class SvsProvider {
       // Ignore updates from self
       if (origin === this) return;
 
-      // Add update to the bundler which will eventually publish to SVS and store in IndexedDB
-      await bundler.produce(update);
+      const write = (async () => {
+        if (this.wksp.can_publish?.() === false) {
+          await this.persistLocalUpdate(uuid, update);
+          if (!this.destroyed) await this.wksp.on_sync_gap?.({ reason: 'unpublished' });
+          return;
+        }
+        await bundler.produce(update);
+      })();
+      await this.trackLocalWrite(uuid, write);
     });
 
     // Cleanup on document destroy
     doc.once('destroy', () => {
+      this.pendingDependencies.delete(uuid);
+      const issued = bundler.issue();
+      const writes = Array.from(this.pendingLocalWrites).filter(([, id]) => id === uuid).map(([write]) => write);
+      const flushing = Promise.all([issued, ...writes]).then(() => {});
+      this.closingDocs.set(uuid, flushing);
+      void flushing.catch((err) => console.error('Failed to flush closing document', err)).finally(() => {
+        if (this.closingDocs.get(uuid) === flushing) this.closingDocs.delete(uuid);
+      });
       bundler.dispose();
       this.docs.delete(uuid);
       this.bundlers.delete(uuid);
       this.aware.delete(uuid);
     });
 
+    if (this.started) await this.checkDependencies(uuid, doc);
     return doc;
   }
 
@@ -486,7 +607,14 @@ export class SvsProvider {
    */
   private async persist(updates: { uuid: string; update: Uint8Array }[]) {
     const utime = utils.monotonicEpoch();
-    const id = await this.db.updatePutAll(updates.map((update) => ({ ...update, utime })));
+    const write = this.db.updatePutAll(updates.map((update) => ({ ...update, utime })));
+    this.pendingWrites.add(write);
+    let id: number;
+    try {
+      id = await write;
+    } finally {
+      this.pendingWrites.delete(write);
+    }
 
     // Mark the document as dirty
     for (const { uuid } of updates) {

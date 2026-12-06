@@ -28,7 +28,11 @@ export class Group {
     member_indexes_by_identity_prefix(identity_prefix: Uint8Array): Uint32Array;
     merge_pending_commit(): void;
     my_index(): number;
+    recovery_members(): Array<any>;
     remove_member(leaves: Uint32Array): any;
+    sign_recovery_message(payload: Uint8Array): Uint8Array;
+    verify_recovery_message(identity: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean;
+    verify_recovery_signature(public_key: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -36,26 +40,30 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_client_free: (a: number, b: number) => void;
-    readonly __wbg_group_free: (a: number, b: number) => void;
+    readonly client_new: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly client_create_group: (a: number) => [number, number, number];
-    readonly client_export_storage_snapshot: (a: number) => [number, number, number, number];
-    readonly client_import_storage_snapshot: (a: number, b: number, c: number) => [number, number];
-    readonly client_join_from_welcome: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly client_key_package: (a: number) => [number, number, number, number];
     readonly client_key_package_identity: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly client_join_from_welcome: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly client_export_storage_snapshot: (a: number) => [number, number, number, number];
+    readonly client_import_storage_snapshot: (a: number, b: number, c: number) => [number, number];
     readonly client_load_group: (a: number, b: number, c: number) => [number, number, number];
-    readonly client_new: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly group_add_members: (a: number, b: number, c: number) => [number, number, number];
+    readonly __wbg_group_free: (a: number, b: number) => void;
     readonly group_apply_commit: (a: number, b: number, c: number) => [number, number];
-    readonly group_epoch: (a: number) => bigint;
-    readonly group_export_secret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
-    readonly group_group_id_bytes: (a: number) => [number, number];
-    readonly group_member_identities: (a: number) => [number, number, number];
-    readonly group_member_indexes_by_identity: (a: number, b: number, c: number) => [number, number];
-    readonly group_member_indexes_by_identity_prefix: (a: number, b: number, c: number) => [number, number];
     readonly group_merge_pending_commit: (a: number) => [number, number];
     readonly group_my_index: (a: number) => number;
+    readonly group_group_id_bytes: (a: number) => [number, number];
+    readonly group_epoch: (a: number) => bigint;
+    readonly group_add_members: (a: number, b: number, c: number) => [number, number, number];
     readonly group_remove_member: (a: number, b: number, c: number) => [number, number, number];
+    readonly group_member_indexes_by_identity_prefix: (a: number, b: number, c: number) => [number, number];
+    readonly group_member_indexes_by_identity: (a: number, b: number, c: number) => [number, number];
+    readonly group_member_identities: (a: number) => [number, number, number];
+    readonly group_sign_recovery_message: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly group_verify_recovery_signature: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+    readonly group_verify_recovery_message: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
+    readonly group_recovery_members: (a: number) => [number, number, number];
+    readonly group_export_secret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

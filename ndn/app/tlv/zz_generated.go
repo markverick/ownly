@@ -12,31 +12,35 @@ import (
 type MessageEncoder struct {
 	Length uint
 
-	AeadBlock_encoder     AeadBlockEncoder
-	YjsDelta_encoder      YjsDeltaEncoder
-	DSKRequest_encoder    DSKRequestEncoder
-	DSKResponse_encoder   DSKResponseEncoder
-	DSKACK_encoder        DSKACKEncoder
-	RefreshPing_encoder   RefreshPingEncoder
-	RefreshPong_encoder   RefreshPongEncoder
-	BootJoin_encoder      BootJoinEncoder
-	MlsKeyPackage_encoder MlsBlobRefEncoder
-	MlsCommit_encoder     MlsBlobRefEncoder
-	MlsWelcome_encoder    MlsBlobRefEncoder
+	AeadBlock_encoder            AeadBlockEncoder
+	YjsDelta_encoder             YjsDeltaEncoder
+	DSKRequest_encoder           DSKRequestEncoder
+	DSKResponse_encoder          DSKResponseEncoder
+	DSKACK_encoder               DSKACKEncoder
+	RefreshPing_encoder          RefreshPingEncoder
+	RefreshPong_encoder          RefreshPongEncoder
+	BootJoin_encoder             BootJoinEncoder
+	MlsKeyPackage_encoder        MlsBlobRefEncoder
+	MlsCommit_encoder            MlsBlobRefEncoder
+	MlsWelcome_encoder           MlsBlobRefEncoder
+	TransportKeyRequest_encoder  MlsBlobRefEncoder
+	TransportKeyResponse_encoder MlsBlobRefEncoder
 }
 
 type MessageParsingContext struct {
-	AeadBlock_context     AeadBlockParsingContext
-	YjsDelta_context      YjsDeltaParsingContext
-	DSKRequest_context    DSKRequestParsingContext
-	DSKResponse_context   DSKResponseParsingContext
-	DSKACK_context        DSKACKParsingContext
-	RefreshPing_context   RefreshPingParsingContext
-	RefreshPong_context   RefreshPongParsingContext
-	BootJoin_context      BootJoinParsingContext
-	MlsKeyPackage_context MlsBlobRefParsingContext
-	MlsCommit_context     MlsBlobRefParsingContext
-	MlsWelcome_context    MlsBlobRefParsingContext
+	AeadBlock_context            AeadBlockParsingContext
+	YjsDelta_context             YjsDeltaParsingContext
+	DSKRequest_context           DSKRequestParsingContext
+	DSKResponse_context          DSKResponseParsingContext
+	DSKACK_context               DSKACKParsingContext
+	RefreshPing_context          RefreshPingParsingContext
+	RefreshPong_context          RefreshPongParsingContext
+	BootJoin_context             BootJoinParsingContext
+	MlsKeyPackage_context        MlsBlobRefParsingContext
+	MlsCommit_context            MlsBlobRefParsingContext
+	MlsWelcome_context           MlsBlobRefParsingContext
+	TransportKeyRequest_context  MlsBlobRefParsingContext
+	TransportKeyResponse_context MlsBlobRefParsingContext
 }
 
 func (encoder *MessageEncoder) Init(value *Message) {
@@ -72,6 +76,12 @@ func (encoder *MessageEncoder) Init(value *Message) {
 	}
 	if value.MlsWelcome != nil {
 		encoder.MlsWelcome_encoder.Init(value.MlsWelcome)
+	}
+	if value.TransportKeyRequest != nil {
+		encoder.TransportKeyRequest_encoder.Init(value.TransportKeyRequest)
+	}
+	if value.TransportKeyResponse != nil {
+		encoder.TransportKeyResponse_encoder.Init(value.TransportKeyResponse)
 	}
 
 	l := uint(0)
@@ -130,6 +140,16 @@ func (encoder *MessageEncoder) Init(value *Message) {
 		l += uint(enc.TLNum(encoder.MlsWelcome_encoder.Length).EncodingLength())
 		l += encoder.MlsWelcome_encoder.Length
 	}
+	if value.TransportKeyRequest != nil {
+		l += 1
+		l += uint(enc.TLNum(encoder.TransportKeyRequest_encoder.Length).EncodingLength())
+		l += encoder.TransportKeyRequest_encoder.Length
+	}
+	if value.TransportKeyResponse != nil {
+		l += 1
+		l += uint(enc.TLNum(encoder.TransportKeyResponse_encoder.Length).EncodingLength())
+		l += encoder.TransportKeyResponse_encoder.Length
+	}
 	encoder.Length = l
 
 }
@@ -146,6 +166,8 @@ func (context *MessageParsingContext) Init() {
 	context.MlsKeyPackage_context.Init()
 	context.MlsCommit_context.Init()
 	context.MlsWelcome_context.Init()
+	context.TransportKeyRequest_context.Init()
+	context.TransportKeyResponse_context.Init()
 }
 
 func (encoder *MessageEncoder) EncodeInto(value *Message, buf []byte) {
@@ -251,6 +273,24 @@ func (encoder *MessageEncoder) EncodeInto(value *Message, buf []byte) {
 			pos += encoder.MlsWelcome_encoder.Length
 		}
 	}
+	if value.TransportKeyRequest != nil {
+		buf[pos] = byte(222)
+		pos += 1
+		pos += uint(enc.TLNum(encoder.TransportKeyRequest_encoder.Length).EncodeInto(buf[pos:]))
+		if encoder.TransportKeyRequest_encoder.Length > 0 {
+			encoder.TransportKeyRequest_encoder.EncodeInto(value.TransportKeyRequest, buf[pos:])
+			pos += encoder.TransportKeyRequest_encoder.Length
+		}
+	}
+	if value.TransportKeyResponse != nil {
+		buf[pos] = byte(224)
+		pos += 1
+		pos += uint(enc.TLNum(encoder.TransportKeyResponse_encoder.Length).EncodeInto(buf[pos:]))
+		if encoder.TransportKeyResponse_encoder.Length > 0 {
+			encoder.TransportKeyResponse_encoder.EncodeInto(value.TransportKeyResponse, buf[pos:])
+			pos += encoder.TransportKeyResponse_encoder.Length
+		}
+	}
 }
 
 func (encoder *MessageEncoder) Encode(value *Message) enc.Wire {
@@ -276,6 +316,8 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 	var handled_MlsKeyPackage bool = false
 	var handled_MlsCommit bool = false
 	var handled_MlsWelcome bool = false
+	var handled_TransportKeyRequest bool = false
+	var handled_TransportKeyResponse bool = false
 
 	progress := -1
 	_ = progress
@@ -368,6 +410,18 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 					handled_MlsWelcome = true
 					value.MlsWelcome, err = context.MlsWelcome_context.Parse(reader.Delegate(int(l)), ignoreCritical)
 				}
+			case 222:
+				if true {
+					handled = true
+					handled_TransportKeyRequest = true
+					value.TransportKeyRequest, err = context.TransportKeyRequest_context.Parse(reader.Delegate(int(l)), ignoreCritical)
+				}
+			case 224:
+				if true {
+					handled = true
+					handled_TransportKeyResponse = true
+					value.TransportKeyResponse, err = context.TransportKeyResponse_context.Parse(reader.Delegate(int(l)), ignoreCritical)
+				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -418,6 +472,12 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 	}
 	if !handled_MlsWelcome && err == nil {
 		value.MlsWelcome = nil
+	}
+	if !handled_TransportKeyRequest && err == nil {
+		value.TransportKeyRequest = nil
+	}
+	if !handled_TransportKeyResponse && err == nil {
+		value.TransportKeyResponse = nil
 	}
 
 	if err != nil {
@@ -1412,6 +1472,11 @@ func (encoder *RefreshPongEncoder) Init(value *RefreshPong) {
 	l += 3
 	l += uint(enc.TLNum(len(value.SentAt)).EncodingLength())
 	l += uint(len(value.SentAt))
+	if optval, ok := value.SessionID.Get(); ok {
+		l += 3
+		l += uint(enc.TLNum(len(optval)).EncodingLength())
+		l += uint(len(optval))
+	}
 	encoder.Length = l
 
 }
@@ -1454,6 +1519,14 @@ func (encoder *RefreshPongEncoder) EncodeInto(value *RefreshPong, buf []byte) {
 	pos += uint(enc.TLNum(len(value.SentAt)).EncodeInto(buf[pos:]))
 	copy(buf[pos:], value.SentAt)
 	pos += uint(len(value.SentAt))
+	if optval, ok := value.SessionID.Get(); ok {
+		buf[pos] = 253
+		binary.BigEndian.PutUint16(buf[pos+1:], uint16(1450))
+		pos += 3
+		pos += uint(enc.TLNum(len(optval)).EncodeInto(buf[pos:]))
+		copy(buf[pos:], optval)
+		pos += uint(len(optval))
+	}
 }
 
 func (encoder *RefreshPongEncoder) Encode(value *RefreshPong) enc.Wire {
@@ -1473,6 +1546,7 @@ func (context *RefreshPongParsingContext) Parse(reader enc.WireView, ignoreCriti
 	var handled_Responder bool = false
 	var handled_Freshness bool = false
 	var handled_SentAt bool = false
+	var handled_SessionID bool = false
 
 	progress := -1
 	_ = progress
@@ -1566,6 +1640,18 @@ func (context *RefreshPongParsingContext) Parse(reader enc.WireView, ignoreCriti
 						}
 					}
 				}
+			case 1450:
+				if true {
+					handled = true
+					handled_SessionID = true
+					{
+						var builder strings.Builder
+						_, err = reader.CopyN(&builder, int(l))
+						if err == nil {
+							value.SessionID.Set(builder.String())
+						}
+					}
+				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -1598,6 +1684,9 @@ func (context *RefreshPongParsingContext) Parse(reader enc.WireView, ignoreCriti
 	}
 	if !handled_SentAt && err == nil {
 		err = enc.ErrSkipRequired{Name: "SentAt", TypeNum: 1448}
+	}
+	if !handled_SessionID && err == nil {
+		value.SessionID.Unset()
 	}
 
 	if err != nil {

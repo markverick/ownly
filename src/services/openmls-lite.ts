@@ -26,6 +26,10 @@ type WasmGroup = {
     group_id_bytes(): Uint8Array;
     epoch(): bigint;
     export_secret(label: string, context: Uint8Array, len: number): Uint8Array;
+    recovery_members(): unknown;
+    verify_recovery_signature(publicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean;
+    sign_recovery_message(payload: Uint8Array): Uint8Array;
+    verify_recovery_message(identity: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean;
     free?: () => void;
 };
 
@@ -102,6 +106,26 @@ export class OpenMlsLiteClient {
 
 export class OpenMlsLiteGroup {
     constructor (private readonly inner: WasmGroup) {}
+
+    recoveryMembers(): { identity: string; signingKey: Uint8Array }[] {
+        return Array.from(this.inner.recovery_members() as Iterable<unknown>, (value) => {
+            const member = value as { identity: unknown };
+            if (typeof member.identity !== 'string') throw new Error('Invalid MLS member identity');
+            return { identity: member.identity, signingKey: getU8Field(value, 'signingKey') };
+        });
+    }
+
+    verifyRecoverySignature(publicKey: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean {
+        return this.inner.verify_recovery_signature(publicKey, payload, signature);
+    }
+
+    signRecoveryMessage(payload: Uint8Array): Uint8Array {
+        return this.inner.sign_recovery_message(payload);
+    }
+
+    verifyRecoveryMessage(identity: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean {
+        return this.inner.verify_recovery_message(identity, payload, signature);
+    }
 
     myIndex(): number {
         return this.inner.my_index();

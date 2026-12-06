@@ -93,20 +93,26 @@ export class WorkspaceProjManager {
    * temporarily for the republish and then torn down again.
    */
   public async republishEncryptedState(): Promise<void> {
+    const failures: unknown[] = [];
     for (const meta of this.getProjects()) {
-      const existing = this.instances.get(meta.uuid);
-      if (existing) {
-        await existing.republishEncryptedState();
-        continue;
-      }
-
-      const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
       try {
-        await temp.republishEncryptedState();
-      } finally {
-        await temp.destroy();
+        const existing = this.instances.get(meta.uuid);
+        if (existing) {
+          await existing.republishEncryptedState();
+          continue;
+        }
+
+        const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
+        try {
+          await temp.republishEncryptedState();
+        } finally {
+          await temp.destroy();
+        }
+      } catch (err) {
+        failures.push(err);
       }
     }
+    if (failures.length) throw failures[0];
   }
 }
 

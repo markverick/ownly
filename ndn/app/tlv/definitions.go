@@ -1,6 +1,8 @@
 //go:generate gondn_tlv_gen
 package tlv
 
+import "github.com/named-data/ndnd/std/types/optional"
+
 type Message struct {
 	//+field:struct:AeadBlock
 	AeadBlock *AeadBlock `tlv:"0xC6"`
@@ -25,6 +27,10 @@ type Message struct {
 	MlsCommit *MlsBlobRef `tlv:"0xDA"`
 	//+field:struct:MlsBlobRef
 	MlsWelcome *MlsBlobRef `tlv:"0xDC"`
+	//+field:struct:MlsBlobRef
+	TransportKeyRequest *MlsBlobRef `tlv:"0xDE"`
+	//+field:struct:MlsBlobRef
+	TransportKeyResponse *MlsBlobRef `tlv:"0xE0"`
 }
 
 type AeadBlock struct {
@@ -82,6 +88,8 @@ type RefreshPong struct {
 	Freshness uint64 `tlv:"0x5A6"`
 	//+field:string
 	SentAt string `tlv:"0x5A8"`
+	//+field:string:optional
+	SessionID optional.Optional[string] `tlv:"0x5AA"`
 }
 
 type BootJoin struct {

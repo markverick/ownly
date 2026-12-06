@@ -15,6 +15,8 @@ export type IWkspStats = {
   ignore?: boolean;
   /** Workspace is pending initial setup */
   pendingSetup?: boolean;
+  syncRecoveryPending?: boolean;
+  syncRepublishPending?: boolean;
   /** Local access was revoked; require a fresh invitation to rejoin */
   revoked?: boolean;
   /** Last access time */
@@ -38,6 +40,10 @@ export type IWkspStats = {
   mlsKeys?: IMlsKey[];
   /** Previous device identity replaced after local MLS state was lost. */
   mlsRecoveryPreviousDeviceId?: string;
+  mlsRecoverySessionId?: string;
+  mlsTransportSessionId?: string;
+  mlsTransportMembers?: { identity: string; signingKey: string }[];
+  mlsTransportRecoverySessionId?: string;
   /** Member selected to help recover an owner device into MLS */
   ownerRecoveryHelper?: string;
   /** Time when this owner device requested member-assisted MLS recovery */

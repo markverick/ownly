@@ -111,6 +111,8 @@ export type IdentityKeyInfo = {
 };
 
 export interface WorkspaceAPI {
+  on_sync_gap?: (gap: SyncGap) => Promise<void>;
+  can_publish?: () => boolean;
   /** Name of this user / node */
   name: string;
   /** Overall prefix of workspace */
@@ -167,6 +169,12 @@ export type MlsRefPub = {
   seq_num: number;
 };
 
+export type SyncGap = {
+  reason: 'unavailable' | 'missing_key' | 'missing_dependency' | 'unpublished';
+  session_id?: string;
+  publisher?: string;
+};
+
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
   /** Sync prefix of the instance */
@@ -190,7 +198,7 @@ export interface SvsAloApi {
   /** Publish refresh ping command */
   pub_refresh_ping(request_id: string, requester: string, sentAt: string): Promise<string>;
   /** Publish refresh pong command */
-  pub_refresh_pong(request_id: string, requester: string, responder: string, freshness: number, sentAt: string): Promise<string>;
+  pub_refresh_pong(request_id: string, requester: string, responder: string, freshness: number, sentAt: string, sessionId?: string): Promise<string>;
   /** Publish blob fetch command */
   pub_blob_fetch(name: string, encapsulate: Uint8Array | undefined): Promise<string>;
   /** Publish request for the DSK */
@@ -203,6 +211,8 @@ export interface SvsAloApi {
   /** Publish MLS welcome message for a new member */
   pub_mls_welcome_ref(invitee: string, blobName: string, sessionId: string): Promise<string>;
   /** Publish MLS commit message for a group change */
+  pub_transport_key_request(invitee: string, blobName: string, sessionId: string): Promise<string>;
+  pub_transport_key_response(invitee: string, blobName: string, sessionId: string): Promise<string>;
   pub_mls_commit_ref(invitee: string, blobName: string, sessionId: string): Promise<string>;
   /** Retry encrypted publications that were waiting for an MLS session key */
   retry_pending_decrypts?(): Promise<void>;
@@ -212,9 +222,12 @@ export interface SvsAloApi {
     on_yjs_delta: SvsAloSub<{ uuid: string; binary: Uint8Array }>;
     on_mls_kp_ref?: SvsAloSub<MlsRefPub>;
     on_mls_welcome_ref?: SvsAloSub<MlsRefPub>;
+    on_transport_key_request?: SvsAloSub<MlsRefPub>;
+    on_transport_key_response?: SvsAloSub<MlsRefPub>;
     on_mls_commit_ref?: SvsAloSub<MlsRefPub>;
     on_refresh_ping?: SvsAloSub<RefreshPingPub>;
     on_refresh_pong?: SvsAloSub<RefreshPongPub>;
+    on_sync_gap?: SvsAloSub<SyncGap>;
   }): Promise<void>;
 
   /** Awareness instance piggybacking on this SVS instance */
@@ -238,6 +251,7 @@ export type RefreshPingPub = SvsAloPubInfo & {
 };
 
 export type RefreshPongPub = SvsAloPubInfo & {
+  session_id?: string;
   request_id: string;
   requester: string;
   responder: string;
